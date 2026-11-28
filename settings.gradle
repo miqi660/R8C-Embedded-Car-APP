@@ -28,4 +28,3 @@ dependencyResolutionManagement {
 }
 rootProject.name = "R8C控制平台"
 include ':app'
-include ':opencv'
