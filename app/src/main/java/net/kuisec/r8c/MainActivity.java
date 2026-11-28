@@ -36,6 +36,7 @@ import static net.kuisec.r8c.Const.TaskConst.TEXT_REC_FLAG;
 import static net.kuisec.r8c.Const.TaskConst.TFT_REC_FLAG;
 import static net.kuisec.r8c.Const.TaskConst.TRAFFIC_LIGHT_REC_FLAG;
 
+import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.Notification;
@@ -43,6 +44,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.res.Resources;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -64,6 +66,7 @@ import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.NotificationCompat;
+import androidx.core.content.ContextCompat;
 import androidx.core.content.res.ResourcesCompat;
 import androidx.core.widget.NestedScrollView;
 import androidx.fragment.app.Fragment;
@@ -72,6 +75,8 @@ import com.hyperai.hyperlpr3.HyperLPR3;
 import com.hyperai.hyperlpr3.bean.HyperLPRParameter;
 
 import net.kuisec.r8c.Adapter.PagerItemAdapter;
+import net.kuisec.r8c.Bean.OCRRect;
+import net.kuisec.r8c.Bean.RectResult;
 import net.kuisec.r8c.Bean.ServiceBean;
 import net.kuisec.r8c.CustomView.MainDialog;
 import net.kuisec.r8c.Fragment.CarStateFragment;
@@ -87,6 +92,7 @@ import net.kuisec.r8c.Utils.HandlerUtil;
 import net.kuisec.r8c.Utils.ImgPcsUtil;
 import net.kuisec.r8c.Utils.LogUtil;
 import net.kuisec.r8c.Utils.PermissionUtil;
+import net.kuisec.r8c.Utils.PhoneCameraDebugController;
 import net.kuisec.r8c.Utils.SharedPreferencesUtil;
 import net.kuisec.r8c.Utils.TalkUtil;
 import net.kuisec.r8c.Utils.ThemeUtil;
@@ -96,6 +102,7 @@ import net.kuisec.r8c.Utils.WifiUtil;
 import net.kuisec.r8c.databinding.ActivityMainBinding;
 import net.kuisec.r8c.databinding.CarStateFragmentBinding;
 import net.kuisec.r8c.ipc.PluginManager;
+import net.kuisec.r8c.rec.LocalRecEngine;
 
 import org.opencv.android.OpenCVLoader;
 
@@ -138,6 +145,11 @@ public class MainActivity extends AppCompatActivity implements View.OnClickListe
     Bitmap bitmap;
     DisplayMetrics dm;
     boolean isExit = false;
+    /**
+     * 手机摄像头实时 DEBUG 控制器
+     */
+    private PhoneCameraDebugController phoneCameraController;
+    private ActivityResultLauncher<String> cameraPermissionLauncher;
     /**
      * 悬浮窗
      */
@@ -186,6 +198,15 @@ public class MainActivity extends AppCompatActivity implements View.OnClickListe
         stayAlive();
     }
 
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        if (phoneCameraController != null) {
+            phoneCameraController.release();
+        }
+        LocalRecEngine.release();
+    }
+
 
     /**
      * 前台通知保活，防止程序进入后台，手机内存不足回收程序
@@ -227,6 +248,17 @@ public class MainActivity extends AppCompatActivity implements View.OnClickListe
         binding.logContent.setOnClickListener(this);
         binding.logLayout.setOnTouchListener(logOnTouchListener);
         binding.handLogModel.setOnClickListener(this);
+        binding.btnPhoneCamera.setOnClickListener(this);
+        binding.btnDebugOcr.setOnClickListener(this);
+        binding.btnDebugTlr.setOnClickListener(this);
+        binding.btnDebugTsr.setOnClickListener(this);
+        binding.btnDebugVtr.setOnClickListener(this);
+        binding.btnDebugMr.setOnClickListener(this);
+        binding.btnDebugHbr.setOnClickListener(this);
+        binding.btnDebugLpr.setOnClickListener(this);
+        binding.btnDebugQr.setOnClickListener(this);
+        binding.btnDebugFreeze.setOnClickListener(this);
+        binding.btnDebugSwitchCam.setOnClickListener(this);
 
         carStateFragment = CarStateFragment.newInstance();
 
@@ -264,13 +296,17 @@ public class MainActivity extends AppCompatActivity implements View.OnClickListe
                     Toast.makeText(MainActivity.this, (String) msg.obj, Toast.LENGTH_SHORT).show();
                     break;
                 case HandlerUtil.CAMERA_IMG_FLAG:
-                    binding.camera.setImageBitmap(bitmap);
-                    ImgPcsUtil.setBitmap(bitmap);
+                    if (!isPhoneCameraActive()) {
+                        binding.camera.setImageBitmap(bitmap);
+                        ImgPcsUtil.setBitmap(bitmap);
+                    }
                     break;
                 case HandlerUtil.DEBUG_IMG_FLAG:
                     floatDisplay.setScaleType(ImageView.ScaleType.CENTER_CROP);
                     floatDisplay.setImageBitmap((Bitmap) msg.obj);
-                    ImgPcsUtil.setBitmap((Bitmap) msg.obj);
+                    if (!isPhoneCameraActive()) {
+                        ImgPcsUtil.setBitmap((Bitmap) msg.obj);
+                    }
                     break;
                 case HandlerUtil.VOICE:
                     Toast.makeText(MainActivity.this, (String) msg.obj, Toast.LENGTH_SHORT).show();
@@ -295,6 +331,7 @@ public class MainActivity extends AppCompatActivity implements View.OnClickListe
             }
         });
         FileUtil.init(launcher);
+        initPhoneCameraDebug();
         //共享文件工具类初始化
         SharedPreferencesUtil.init(getApplicationContext());
         //日志工具类初始化
@@ -309,10 +346,11 @@ public class MainActivity extends AppCompatActivity implements View.OnClickListe
         WifiUtil.wifiStateListener();
         //socket状态监听
         CommunicationUtil.socketStateListener();
-        //加载C++库
+        //加载C++库及本地识别引擎
         ThreadUtil.createThread(() -> {
             initLoadOpenCv();
             initLoadLPR();
+            LocalRecEngine.init(getApplicationContext());
             initLoadPlugin();
         });
         //提交任务到缓冲
@@ -534,12 +572,178 @@ public class MainActivity extends AppCompatActivity implements View.OnClickListe
         Log.e("摄像头异常", e.toString());
         e.printStackTrace();
         bitmap = null;
-        HandlerUtil.sendMsg(HandlerUtil.CAMERA_IMG_FLAG);
+        if (!isPhoneCameraActive()) {
+            HandlerUtil.sendMsg(HandlerUtil.CAMERA_IMG_FLAG);
+            runOnUiThread(() -> binding.cameraIP.setText("IP:未连接摄像头"));
+        }
         if (CommunicationUtil.isSocketConnection()) {
             call.cancel();
             HandlerUtil.sendMsg(HandlerUtil.CAMERA_IP_FLAG, HandlerUtil.CAMERA_IP_OPEN);
         }
-        runOnUiThread(() -> binding.cameraIP.setText("IP:未连接摄像头"));
+    }
+
+    /**
+     * 初始化手机摄像头实时 DEBUG 控制器与权限申请回调
+     */
+    private void initPhoneCameraDebug() {
+        cameraPermissionLauncher = registerForActivityResult(
+                new ActivityResultContracts.RequestPermission(),
+                granted -> {
+                    if (granted) {
+                        phoneCameraController.start(this);
+                    } else {
+                        HandlerUtil.sendMsg("需要授予相机权限才能使用手机摄像头 DEBUG");
+                    }
+                }
+        );
+
+        phoneCameraController = new PhoneCameraDebugController(this, new PhoneCameraDebugController.Callback() {
+            @Override
+            public void onFrame(Bitmap frame) {
+                ImgPcsUtil.setBitmap(frame);
+                runOnUiThread(() -> {
+                    if (isPhoneCameraActive()) {
+                        binding.camera.setImageBitmap(frame);
+                    }
+                });
+            }
+
+            @SuppressLint("SetTextI18n")
+            @Override
+            public void onStateChanged(boolean running, boolean frontCamera, boolean frozen) {
+                runOnUiThread(() -> {
+                    if (running) {
+                        String lens = frontCamera ? "前置" : "后置";
+                        String stateText = frozen ? "已定格" : "实时DEBUG";
+                        binding.btnPhoneCamera.setText("关闭相机");
+                        binding.phoneCameraBar.setVisibility(View.VISIBLE);
+                        binding.btnDebugFreeze.setText(frozen ? "继续" : "定格");
+                        binding.cameraIP.setText("手机摄像头(" + lens + ") · " + stateText);
+                    } else {
+                        binding.btnPhoneCamera.setText("手机相机");
+                        binding.phoneCameraBar.setVisibility(View.GONE);
+                        binding.btnDebugFreeze.setText("定格");
+                        binding.cameraIP.setText(CameraCmdUtil.getIP() != null && !CameraCmdUtil.getIP().isEmpty()
+                                ? "IP:" + CameraCmdUtil.getIP()
+                                : getString(R.string.ip));
+                        if (bitmap != null) {
+                            binding.camera.setImageBitmap(bitmap);
+                            ImgPcsUtil.setBitmap(bitmap);
+                        } else {
+                            binding.camera.setImageDrawable(null);
+                        }
+                    }
+                });
+            }
+
+            @Override
+            public void onError(String message) {
+                LogUtil.printLog(message);
+                HandlerUtil.sendMsg(message);
+            }
+        });
+    }
+
+    public boolean isPhoneCameraActive() {
+        return phoneCameraController != null && phoneCameraController.isRunning();
+    }
+
+    /**
+     * 切换手机摄像头实时取图 DEBUG 模式
+     */
+    public void togglePhoneCameraDebug() {
+        if (phoneCameraController == null) {
+            return;
+        }
+        if (phoneCameraController.isRunning()) {
+            phoneCameraController.stop();
+            LogUtil.printLog("已关闭手机摄像头 DEBUG 模式");
+            HandlerUtil.sendMsg("已关闭手机摄像头 DEBUG");
+            return;
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            phoneCameraController.start(this);
+            LogUtil.printLog("已开启手机摄像头实时 DEBUG 模式");
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA);
+        }
+    }
+
+    private void runQuickPhoneDebug(String action) {
+        Bitmap current = ImgPcsUtil.getImg();
+        if (current == null) {
+            HandlerUtil.sendMsg("当前无可用图像帧");
+            return;
+        }
+        ThreadUtil.createThread(() -> {
+            long startMs = TimeUtil.getMsTime();
+            switch (action) {
+                case "ocr": {
+                    List<OCRRect> results = ImgPcsUtil.ocr(ImgPcsUtil.equalScaleImage(current), false);
+                    long cost = TimeUtil.getMsTime() - startMs;
+                    if (results.isEmpty()) {
+                        LogUtil.printLog("手机DEBUG OCR：未识别到文字（" + cost + "ms）");
+                        HandlerUtil.sendMsg("OCR 未识别到文字");
+                    } else {
+                        StringBuilder sb = new StringBuilder();
+                        for (OCRRect r : results) {
+                            if (sb.length() > 0) sb.append(" ");
+                            sb.append(r.getLabel());
+                            LogUtil.printLog("手机DEBUG OCR：" + r.getLabel() + " 置信率：" + r.getConfidence());
+                        }
+                        HandlerUtil.sendMsg("OCR(" + cost + "ms)：" + sb);
+                    }
+                    break;
+                }
+                case "tlr":
+                case "tsr":
+                case "vtr":
+                case "mr":
+                case "hbr": {
+                    List<RectResult> results = ImgPcsUtil.imageRecognition(current, action);
+                    long cost = TimeUtil.getMsTime() - startMs;
+                    ImgPcsUtil.drawLabels(results, current, false);
+                    if (results.isEmpty()) {
+                        LogUtil.printLog("手机DEBUG " + action.toUpperCase() + "：未检测到目标（" + cost + "ms）");
+                        HandlerUtil.sendMsg(action.toUpperCase() + " 未检测到目标");
+                    } else {
+                        StringBuilder sb = new StringBuilder();
+                        int show = Math.min(3, results.size());
+                        for (int i = 0; i < show; i++) {
+                            if (i > 0) sb.append(", ");
+                            RectResult r = results.get(i);
+                            sb.append(String.format(java.util.Locale.CHINA, "%s(%.2f)", r.getLabel(), r.getConfidence()));
+                        }
+                        if (results.size() > show) {
+                            sb.append(" 等").append(results.size()).append("项");
+                        }
+                        LogUtil.printLog("手机DEBUG " + action.toUpperCase() + "：" + sb + "，耗时 " + cost + "ms");
+                        HandlerUtil.sendMsg(action.toUpperCase() + "(" + cost + "ms)：" + sb);
+                    }
+                    break;
+                }
+                case "lpr": {
+                    List<RectResult> results = ImgPcsUtil.findLP(current);
+                    long cost = TimeUtil.getMsTime() - startMs;
+                    ImgPcsUtil.drawLabels(results, current, false);
+                    if (results.isEmpty()) {
+                        HandlerUtil.sendMsg("未识别到车牌");
+                    } else {
+                        HandlerUtil.sendMsg("车牌(" + cost + "ms)：" + results.get(0).getLabel());
+                    }
+                    break;
+                }
+                case "qr": {
+                    boolean ok = ImgPcsUtil.recColorQRCode(net.kuisec.r8c.Const.SignConst.A_FLAG, current);
+                    if (!ok) {
+                        ImgPcsUtil.recBWQRCode(net.kuisec.r8c.Const.SignConst.A_FLAG, current);
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        });
     }
 
 
@@ -894,6 +1098,43 @@ public class MainActivity extends AppCompatActivity implements View.OnClickListe
                 LogUtil.queryHandLogModel();
                 HandlerUtil.postDelayed(() -> binding.logLayout.fullScroll(NestedScrollView.FOCUS_DOWN), 560);
                 break;
+            case R.id.btn_phone_camera:
+                togglePhoneCameraDebug();
+                break;
+            case R.id.btn_debug_ocr:
+                runQuickPhoneDebug("ocr");
+                break;
+            case R.id.btn_debug_tlr:
+                runQuickPhoneDebug("tlr");
+                break;
+            case R.id.btn_debug_tsr:
+                runQuickPhoneDebug("tsr");
+                break;
+            case R.id.btn_debug_vtr:
+                runQuickPhoneDebug("vtr");
+                break;
+            case R.id.btn_debug_mr:
+                runQuickPhoneDebug("mr");
+                break;
+            case R.id.btn_debug_hbr:
+                runQuickPhoneDebug("hbr");
+                break;
+            case R.id.btn_debug_lpr:
+                runQuickPhoneDebug("lpr");
+                break;
+            case R.id.btn_debug_qr:
+                runQuickPhoneDebug("qr");
+                break;
+            case R.id.btn_debug_freeze:
+                if (phoneCameraController != null) {
+                    phoneCameraController.toggleFreeze();
+                }
+                break;
+            case R.id.btn_debug_switch_cam:
+                if (phoneCameraController != null) {
+                    phoneCameraController.toggleFacing();
+                }
+                break;
             default:
                 break;
         }
@@ -909,7 +1150,7 @@ public class MainActivity extends AppCompatActivity implements View.OnClickListe
         @SuppressLint("ClickableViewAccessibility")
         @Override
         public boolean onTouch(View v, MotionEvent event) {
-            if (bitmap != null) {
+            if (!isPhoneCameraActive() && bitmap != null) {
                 switch (event.getAction() & MotionEvent.ACTION_MASK) {
                     // 点击位置坐标
                     case MotionEvent.ACTION_DOWN:

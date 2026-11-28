@@ -35,6 +35,7 @@ import net.kuisec.r8c.Bean.ServiceBean;
 import net.kuisec.r8c.Const.SleepTimesConst;
 import net.kuisec.r8c.MainActivity;
 import net.kuisec.r8c.R;
+import net.kuisec.r8c.rec.LocalRecEngine;
 
 import org.opencv.android.Utils;
 import org.opencv.core.Core;
@@ -76,9 +77,9 @@ public class ImgPcsUtil {
     //实时图像
     private static Bitmap debugImg;
 
-    private static boolean recOver = false;
-    private static List<OCRResult> ocrRL;
-    private static List<RectResult> rectRL;
+    private static volatile boolean recOver = false;
+    private static List<OCRResult> ocrRL = new ArrayList<>();
+    private static List<RectResult> rectRL = new ArrayList<>();
 
     public static final String OCR = "ocr";
     public static final String TLR = "tlr";
@@ -131,7 +132,7 @@ public class ImgPcsUtil {
      * 如何做到数据接收后通知发送者？
      * 用全局变量+循环阻塞？
      */
-    public static final Messenger messenger = new Messenger(new Handler(Looper.myLooper()) {
+    public static final Messenger messenger = new Messenger(new Handler(Looper.getMainLooper()) {
         @Override
         public void handleMessage(@NonNull Message msg) {
             msg.getData().setClassLoader(OCRResult.class.getClassLoader());
@@ -241,25 +242,55 @@ public class ImgPcsUtil {
         recOver = false;
         if (method.equals(OCR)) ocrRL = new ArrayList<>();
         else rectRL = new ArrayList<>();
-        ByteArrayOutputStream imgBytes = new ByteArrayOutputStream();
-        img.compress(Bitmap.CompressFormat.JPEG, 100, imgBytes);
-        //组装消息
-        Message message = Message.obtain();
-        Bundle bundle = new Bundle();
-        bundle.putString("msg", "rec");
-        bundle.putByteArray("data", imgBytes.toByteArray());
-        message.setData(bundle);
-        message.replyTo = ImgPcsUtil.messenger;
-        try {
-            //发送消息
-            ServiceBean serviceBean = MainActivity.serviceMap.get(method);
-            if (serviceBean != null) {
-                serviceBean.manager.messenger.send(message);
-            }
-        } catch (RemoteException e) {
-            HandlerUtil.sendMsg("与插件通信出现异常，请检查“" + method.toUpperCase() + "”插件是否运行或传输的图片是否太大！");
+        if (img == null) {
+            recOver = true;
+            return;
         }
-        waitRec(timeoutMsg);
+        // 优先检查外部插件服务是否已连接；未安装外部插件时自动走内置本地推理引擎
+        ServiceBean serviceBean = MainActivity.serviceMap != null ? MainActivity.serviceMap.get(method) : null;
+        if (serviceBean != null && serviceBean.manager != null && serviceBean.manager.messenger != null) {
+            ByteArrayOutputStream imgBytes = new ByteArrayOutputStream();
+            img.compress(Bitmap.CompressFormat.JPEG, 100, imgBytes);
+            Message message = Message.obtain();
+            Bundle bundle = new Bundle();
+            bundle.putString("msg", "rec");
+            bundle.putByteArray("data", imgBytes.toByteArray());
+            message.setData(bundle);
+            message.replyTo = ImgPcsUtil.messenger;
+            try {
+                serviceBean.manager.messenger.send(message);
+                waitRec(timeoutMsg);
+                return;
+            } catch (RemoteException e) {
+                HandlerUtil.sendMsg("与插件通信出现异常，尝试回退本地引擎：" + method.toUpperCase());
+            }
+        }
+
+        if (LocalRecEngine.supports(method)) {
+            if (OCR.equals(method)) {
+                List<OCRResult> results = LocalRecEngine.recognizeOcr(img);
+                for (OCRResult ocrResult : results) {
+                    ocrRL.add(ocrResult);
+                    LogUtil.printSystemLog("文字识别", ocrResult.getLabel() + "," + ocrResult.getConfidence());
+                }
+            } else {
+                List<RecResult> results = LocalRecEngine.detect(method, img);
+                for (RecResult result : results) {
+                    int x1 = result.getStartTopPoint()[0];
+                    int y1 = result.getStartTopPoint()[1];
+                    int x2 = result.getEndBottomPoint()[0];
+                    int y2 = result.getEndBottomPoint()[1];
+                    Rect rect = new Rect(new Point(x1, y1), new Point(x2, y2));
+                    RectResult rectResult = new RectResult(result.getLabel(), result.getConfidence(), rect);
+                    LogUtil.printSystemLog("图像识别", result.getLabel() + "," + result.getConfidence());
+                    rectRL.add(rectResult);
+                }
+            }
+            recOver = true;
+        } else {
+            HandlerUtil.sendMsg("未找到“" + method.toUpperCase() + "”外部插件，且当前版本尚未内置该模型");
+            recOver = true;
+        }
     }
 
 
@@ -455,38 +486,40 @@ public class ImgPcsUtil {
      */
     private static void excludeText(List<OCRRect> results, Mat srcMat, boolean rotate, int rotationAngle) {
         if (!ocrRL.isEmpty()) {
+            double ocrTh = Double.parseDouble(SharedPreferencesUtil.queryKey2Value(SharedPreferencesUtil.ocrTh));
+            Mat debugMat = srcMat.clone();
             for (OCRResult result : ocrRL) {
                 //只回传置信率大于指定百分比的识别结果
-                double ocrTh = Double.parseDouble(SharedPreferencesUtil.queryKey2Value("ocrTh"));
                 if (result.getConfidence() >= ocrTh) {
-                    //将符合阈值的文字涂白
-                    int width = result.getEndBottomPoint()[0] - result.getStartTopPoint()[0];
-                    int height = result.getEndBottomPoint()[1] - result.getStartTopPoint()[1];
-                    Rect rect = new Rect(result.getStartTopPoint()[0], result.getStartTopPoint()[1], width, height);
-//                    Imgproc.rectangle(srcMat, rect, new Scalar(255, 255, 255), -1);
+                    int x = Math.max(0, Math.min(result.getStartTopPoint()[0], result.getEndBottomPoint()[0]));
+                    int y = Math.max(0, Math.min(result.getStartTopPoint()[1], result.getEndBottomPoint()[1]));
+                    int width = Math.max(1, Math.abs(result.getEndBottomPoint()[0] - result.getStartTopPoint()[0]));
+                    int height = Math.max(1, Math.abs(result.getEndBottomPoint()[1] - result.getStartTopPoint()[1]));
+                    Rect rect = new Rect(x, y, width, height);
+                    if (rotate) {
+                        Imgproc.rectangle(srcMat, rect, new Scalar(255, 255, 255, 255), -1);
+                    }
+                    Imgproc.rectangle(debugMat, rect, new Scalar(0, 220, 80, 255), 2, Imgproc.LINE_AA);
                     //存储识别信息
                     OCRRect ocrRectResult = new OCRRect(result.getLabel(), rotationAngle, result.getConfidence(), rect);
                     results.add(ocrRectResult);
-                    //将涂白的图像显示到Debug窗口
-                    HandlerUtil.sendMsg(HandlerUtil.DEBUG_IMG_FLAG, matToBitmap(srcMat));
                     LogUtil.printLog("原始有效文字：" + result.getLabel() + "，置信率：" + result.getConfidence());
                 } else {
                     LogUtil.printLog("无效文字：" + result.getLabel() + "，置信率：" + result.getConfidence());
                 }
             }
-            //保存涂白后的图片
-            FileUtil.saveImg(matToBitmap(srcMat), "文字涂白识别过程", "");
-            //将涂白的图像顺时针旋转45度
-            if (rotate) {
+            Bitmap debugBitmap = matToBitmap(debugMat);
+            debugMat.release();
+            HandlerUtil.sendMsg(HandlerUtil.DEBUG_IMG_FLAG, debugBitmap);
+            FileUtil.saveImg(debugBitmap, "文字涂白识别过程", "");
+            //将涂白的图像顺时针旋转45度（最多旋转一周，防止递归栈溢出）
+            if (rotate && Math.abs(rotationAngle) < 315) {
                 rotationAngle -= 45;
                 Point center = new Point((double) srcMat.cols() / 2, (double) srcMat.rows() / 2);
                 Size outputSize = new Size(srcMat.cols(), srcMat.rows());
-                //设置旋转任务
-                Mat rotationMat = Imgproc.getRotationMatrix2D(center, rotationAngle, 1);
+                Mat rotationMat = Imgproc.getRotationMatrix2D(center, -45, 1);
                 Imgproc.warpAffine(srcMat, srcMat, rotationMat, outputSize);
-                //再度识别
                 submitRec(matToBitmap(srcMat), OCR, "文字识别超时");
-                //递归检索结果
                 excludeText(results, srcMat, true, rotationAngle);
             }
         }
@@ -505,9 +538,9 @@ public class ImgPcsUtil {
             Mat srcMat = equalScaleImage(img);
             List<OCRRect> results = ocr(srcMat, false);
             if (results.size() > 0) {
-                //顺序读取识别结果并抹除识别结果
-                for (int i = (results.size() - 1); i > -1; i--) {
-                    textRECBuilder.append(DataPcsUtil.chineseFilter(results.get(i).getLabel()));
+                //按自然阅读顺序读取识别结果
+                for (OCRRect ocrRect : results) {
+                    textRECBuilder.append(DataPcsUtil.chineseFilter(ocrRect.getLabel()));
                 }
             }
             if (textRECBuilder.length() > 0) {
@@ -541,9 +574,9 @@ public class ImgPcsUtil {
                     Mat srcMat = equalScaleImage(img);
                     List<OCRRect> results = ocr(srcMat, false);
                     if (!results.isEmpty()) {
-                        //顺序读取识别结果并抹除识别结果
-                        for (int i = (results.size() - 1); i > -1; i--) {
-                            textRECBuilder.append(DataPcsUtil.chineseFilter(results.get(i).getLabel()));
+                        //按自然阅读顺序读取识别结果
+                        for (OCRRect ocrRect : results) {
+                            textRECBuilder.append(DataPcsUtil.chineseFilter(ocrRect.getLabel()));
                         }
                     }
                     if (textRECBuilder.length() > 0) {
@@ -587,9 +620,9 @@ public class ImgPcsUtil {
                     //判断最多三次含真
                     List<OCRRect> results = ocr(srcMat, false);
                     if (!results.isEmpty()) {
-                        //顺序读取识别结果并抹除识别结果
-                        for (int i = (results.size() - 1); i > -1; i--) {
-                            textRECBuilder.append(DataPcsUtil.chineseFilter(results.get(i).getLabel()));
+                        //按自然阅读顺序读取识别结果
+                        for (OCRRect ocrRect : results) {
+                            textRECBuilder.append(DataPcsUtil.chineseFilter(ocrRect.getLabel()));
                         }
                     }
                     if (textRECBuilder.length() > 0 && textRECBuilder.toString().contains("真")) {
@@ -943,16 +976,24 @@ public class ImgPcsUtil {
     public static boolean parseShapes(List<RectResult> rectResults, Bitmap img, boolean traIsRec, List<RectResult> drawLabels) {
         HandlerUtil.sendMsg(HandlerUtil.VOICE, "多边形查找和识别");
         boolean recSuccess = false;
-        //五个以上图形才算正常图形页面，少于5个算无效
-        if (rectResults.size() > 5) {
+        //未连接小车（离线调试）时允许任意 >=1 个图形直接展示，竞赛联调仍保持 >5 过滤无效页
+        int minShapes = CommunicationUtil.isSocketConnection() ? 5 : 0;
+        if (rectResults.size() > minShapes) {
             //删除历史识别数据
 //            SharedPreferencesUtil.deleteShapeColorRecHistoryStorage();
             //开始解析
             for (RectResult result : rectResults) {
                 //匹配形状
                 if (shapeLabels.contains(result.getLabel())) {
-                    //裁剪图形，分类
-                    Mat shapeMat = bitmapToMat(img).submat(result.getRect());
+                    //裁剪图形，分类（安全边界裁剪防止 submat 越界）
+                    Mat fullMat = bitmapToMat(img);
+                    Rect safeRect = clampRect(result.getRect(), fullMat.cols(), fullMat.rows());
+                    if (safeRect == null) {
+                        fullMat.release();
+                        continue;
+                    }
+                    Mat shapeMat = fullMat.submat(safeRect).clone();
+                    fullMat.release();
                     //定义卷积核，处理图形光滑度
                     Mat kernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, new Size(3, 3));
                     Imgproc.cvtColor(shapeMat, shapeMat, Imgproc.COLOR_BGR2HSV);
@@ -1007,6 +1048,7 @@ public class ImgPcsUtil {
                     //读取图形数据内容，然后自增，最后覆盖数据
                     String shapeCount = String.valueOf(Integer.parseInt(SharedPreferencesUtil.queryKey2Value(shapeLabel)) + 1);
                     SharedPreferencesUtil.insert(shapeLabel, shapeCount);
+                    LogUtil.printLog("多边形识别：" + shapeLabel + "（累计 " + shapeCount + "）");
                     drawLabels.add(result);
                     recSuccess = true;
                 }
@@ -1033,7 +1075,9 @@ public class ImgPcsUtil {
             //迭代绘制
             List<RectResult> drawLabels = new ArrayList<>();
             Bitmap img = getImg();
-            for (int p = 0; p < maxRecCount; p++) {
+            // 离线手机/本地图调试时只执行单轮，避免空等 12 次 TFT 翻页超时
+            int attempts = CommunicationUtil.isSocketConnection() ? maxRecCount : 1;
+            for (int p = 0; p < attempts; p++) {
                 if (recSuccess) {
                     break;
                 } else {
@@ -1051,7 +1095,7 @@ public class ImgPcsUtil {
                     }
                 }
                 //默认翻一页，识别不到掉头再翻一页
-                if (!recSuccess) {
+                if (!recSuccess && attempts > 1) {
                     tftDown(classID);
                 }
             }
@@ -1428,8 +1472,16 @@ public class ImgPcsUtil {
                             if (result.getLabel().equals("person")) {
                                 //查询是否开启口罩检测
                                 if (!SharedPreferencesUtil.queryKey2Value(SharedPreferencesUtil.personMask).equals("无")) {
-                                    Mat subMat = bitmapToMat(img).submat(result.getRect());
+                                    Mat fullMat = bitmapToMat(img);
+                                    Rect safeRect = clampRect(result.getRect(), fullMat.cols(), fullMat.rows());
+                                    if (safeRect == null) {
+                                        fullMat.release();
+                                        continue;
+                                    }
+                                    Mat subMat = fullMat.submat(safeRect).clone();
+                                    fullMat.release();
                                     List<RectResult> mrResults = imageRecognition(matToBitmap(subMat), MR);
+                                    subMat.release();
                                     boolean hasMask = false;
                                     for (RectResult mrResult : mrResults) {
                                         if (maskLabels.contains(mrResult.getLabel())) {
@@ -1483,6 +1535,11 @@ public class ImgPcsUtil {
                         String label = "";
                         RectResult rectResult = rectResults.get(0);
                         switch (rectResult.getLabel()) {
+                            case "Bicycle":
+                                label = "00";
+                                drawLabels.add(0, rectResult);
+                                recSuccess = true;
+                                break;
                             case "Motorcycle":
                                 label = "01";
                                 drawLabels.add(0, rectResult);
@@ -1500,6 +1557,7 @@ public class ImgPcsUtil {
                                 break;
                         }
                         if (recSuccess) {
+                            SharedPreferencesUtil.insert(SharedPreferencesUtil.vehicleType, rectResult.getLabel());
                             SharedPreferencesUtil.insert(SharedPreferencesUtil.hex + 1, "2023" + label);
                         }
                     }
@@ -1550,6 +1608,20 @@ public class ImgPcsUtil {
         }
     }
 
+
+    private static Rect clampRect(Rect rect, int maxW, int maxH) {
+        if (rect == null || maxW <= 0 || maxH <= 0) {
+            return null;
+        }
+        int x1 = Math.max(0, Math.min(rect.x, maxW - 1));
+        int y1 = Math.max(0, Math.min(rect.y, maxH - 1));
+        int x2 = Math.max(x1, Math.min(rect.x + rect.width, maxW));
+        int y2 = Math.max(y1, Math.min(rect.y + rect.height, maxH));
+        if (x2 - x1 < 2 || y2 - y1 < 2) {
+            return null;
+        }
+        return new Rect(x1, y1, x2 - x1, y2 - y1);
+    }
 
     /**
      * TFT 下翻一页

@@ -535,6 +535,7 @@ public class CommunicationUtil {
             case "RightTurn":
                 dataContent = "03";
                 break;
+            case "U-Turn":
             case "U-turn":
                 dataContent = "04";
                 break;

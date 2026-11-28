@@ -147,6 +147,8 @@ public class MainDialog extends DialogFragment {
         list.add(new DialogItemBean(R.drawable.image_rec, "行人识别"));
         list.add(new DialogItemBean(R.drawable.cocr, "TFT 中文查找和识别"));
         list.add(new DialogItemBean(R.drawable.lpr, "TFT 车牌查找和识别"));
+        list.add(new DialogItemBean(R.drawable.camera,
+                activity != null && activity.isPhoneCameraActive() ? "关闭手机摄像头 DEBUG" : "手机摄像头实时 DEBUG"));
 
         RecyclerView.LayoutManager manager = new LinearLayoutManager(getContext());
         binding.recyclerviewDialog.setLayoutManager(manager);
@@ -753,6 +755,12 @@ public class MainDialog extends DialogFragment {
                     //TFT 车牌查找和识别
                     case 20:
                         ImgPcsUtil.recLP(A_FLAG);
+                        break;
+                    //手机摄像头实时 DEBUG
+                    case 21:
+                        if (activity != null) {
+                            activity.togglePhoneCameraDebug();
+                        }
                         break;
                     default:
                         break;

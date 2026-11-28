@@ -48,6 +48,7 @@ public class PermissionUtil {
             add(android.Manifest.permission.WRITE_EXTERNAL_STORAGE);
             add(android.Manifest.permission.READ_EXTERNAL_STORAGE);
             add(android.Manifest.permission.READ_PHONE_STATE);
+            add(android.Manifest.permission.CAMERA);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
                 add(android.Manifest.permission.POST_NOTIFICATIONS);
         }};
